@@ -16,7 +16,44 @@ const MODELS = new Set([
   "models-upconv_7_photo"
 ]);
 
+const OUTPUT_MAX_BYTES = Number(process.env.WAIFU2X_OUTPUT_MAX_BYTES || 2 * 1024 * 1024 * 1024);
+
 fs.mkdirSync(OUTPUT_ROOT, { recursive: true });
+
+// Results are ~5 MB each and nothing ever deleted them, so reading one 600-page
+// gallery left ~3 GB behind in %TEMP%. Keep the newest under a cap instead.
+function sweepOutput() {
+  try {
+    const files = fs
+      .readdirSync(OUTPUT_ROOT)
+      .map((name) => {
+        const full = path.join(OUTPUT_ROOT, name);
+        try {
+          return { full, ...fs.statSync(full) };
+        } catch {
+          return null;
+        }
+      })
+      .filter((f) => f && f.isFile())
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    let total = 0;
+    for (const f of files) {
+      total += f.size;
+      if (total > OUTPUT_MAX_BYTES) {
+        try {
+          fs.unlinkSync(f.full);
+        } catch {
+          /* still being served */
+        }
+      }
+    }
+  } catch {
+    /* best effort */
+  }
+}
+
+sweepOutput();
 
 const server = http.createServer(async (request, response) => {
   try {
@@ -73,7 +110,7 @@ async function upscale(body) {
 
   const scale = clamp(body.scale, 2, 2, 4);
   const noise = clamp(body.noise, 2, -1, 3);
-  const tileSize = clamp(body.tileSize, 256, 64, 512);
+  const tileSize = Number(body.tileSize) === 0 ? 0 : clamp(body.tileSize, 0, 0, 1024);
   const model = MODELS.has(body.model) ? body.model : "models-cunet";
   const modelPath = path.join(VENDOR_DIR, model);
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "waifu2x-userscript-"));
@@ -90,13 +127,15 @@ async function upscale(body) {
       "-n", String(noise),
       "-s", String(scale),
       "-m", modelPath,
-      "-t", String(tileSize)
+      "-t", String(tileSize),
+      "-j", "2:2:2"
     ]);
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 
   const bytes = fs.statSync(outputPath).size;
+  sweepOutput();
   return {
     ok: true,
     engine: "waifu2x-ncnn-vulkan",
